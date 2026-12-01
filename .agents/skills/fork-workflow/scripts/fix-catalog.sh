@@ -22,9 +22,11 @@ if ! ls "$root"/packages/natives/native/*.node >/dev/null 2>&1; then
   exit 1
 fi
 
-# Conflict on models.json? Start from upstream's generated snapshot.
+# Conflict on models.json? Start from upstream's generated snapshot: `main`
+# (the upstream mirror) is the right side for both a kml93 sync merge and a
+# squash PR rebuild, where `--theirs` would be the stale PR branch.
 if (cd "$root" && git ls-files -u -- packages/catalog/src/models.json | grep -q .); then
-  (cd "$root" && git checkout --theirs -- packages/catalog/src/models.json)
+  (cd "$root" && git checkout main -- packages/catalog/src/models.json)
 fi
 
 (cd "$root/packages/catalog" && bun run gen:compat)

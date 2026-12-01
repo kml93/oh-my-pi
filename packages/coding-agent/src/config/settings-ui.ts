@@ -1,23 +1,24 @@
-import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost } from "./settings-defs";
 import { isSettingsInitialized, Settings, settings } from "./settings";
 import { orderedSettings } from "./all-settings";
 import { type AnySetting, lookup } from "./registry";
-
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
-	cfgRetryUsageAwareFallback,
 	cfgDefaultThinkingLevel,
+	cfgRetryUsageAwareFallback,
 	normalizeProviderMaxInFlightRequests,
 	validateProviderMaxInFlightRequests,
 } from "../session/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgTuiVimMode } from "../modes/settings";
+import { cfgComposerPredictions, cfgTuiVimMode } from "../modes/settings";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgContextFilesExtra } from "../session/context-settings";
-import { cfgToolsApprovalMode } from "../tools/settings";
+import { cfgTaskPerCallModelAllow } from "../task/settings";
+import { cfgToolsRestrictedFolders } from "../tools/settings";
+import { cfgAuthUnpausedProviders } from "./model-settings";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
+import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 
 /** Condition over the global settings; hidden (false) until they are initialized. */
 function whenSettings(test: (settings: Settings) => boolean): () => boolean {
@@ -26,10 +27,11 @@ function whenSettings(test: (settings: Settings) => boolean): () => boolean {
 
 const CONDITIONS: Record<string, () => boolean> = {
 	macOS: () => process.platform === "darwin",
-	hasImageProtocol: () => !!TERMINAL.imageProtocol,
-	nativeRendering: () => isNativeRendering(),
+	hasImageProtocol: () => terminalCapabilities().images !== null,
+	nativeRendering: () => nativeRendering(),
 	advisorEnabled: whenSettings(s => cfgAdvisorEnabled.get(s) === true),
 	vimModeEnabled: whenSettings(s => cfgTuiVimMode.get(s) === true),
+	composerPredictionsEnabled: whenSettings(s => cfgComposerPredictions.get(s) === true),
 	hindsightActive: whenSettings(s => cfgMemoryBackend.get(s) === "hindsight"),
 	mnemopiActive: whenSettings(s => cfgMemoryBackend.get(s) === "mnemopi"),
 	autolearnActive: whenSettings(s => cfgAutolearnEnabled.get(s) === true),
@@ -37,8 +39,11 @@ const CONDITIONS: Record<string, () => boolean> = {
 	usageAwareFallbackEnabled: whenSettings(s => cfgRetryUsageAwareFallback.get(s) === true),
 	planModeEnabled: whenSettings(s => cfgPlanEnabled.get(s)),
 	planAutosaveEnabled: whenSettings(s => cfgPlanEnabled.get(s) && cfgPlanAutosave.get(s)),
-	// The editor writes the global layer; hide it so a project-supplied list is never promoted to global.
+	// These editors write the global layer; hide them so a project-supplied list is never promoted to global.
 	contextFilesExtraNotProject: whenSettings(s => cfgContextFilesExtra.provenance(s) !== "project"),
+	restrictedFoldersNotProject: whenSettings(s => cfgToolsRestrictedFolders.provenance(s) !== "project"),
+	perCallModelAllowNotProject: whenSettings(s => cfgTaskPerCallModelAllow.provenance(s) !== "project"),
+	unpausedProvidersNotProject: whenSettings(s => cfgAuthUnpausedProviders.provenance(s) !== "project"),
 };
 
 /** Description suffix telling the panel user that an environment variable is in play. */
@@ -79,12 +84,7 @@ export function createSettingsHost(): SettingsHost {
 	};
 	return {
 		entries,
-		// The running session pins its approval mode (launch flag, then `app.approval.cycle`), so the
-		// panel shows and edits the config value new sessions start from.
-		get: path => {
-			const setting = lookup(path);
-			return setting === cfgToolsApprovalMode ? setting.persisted(settings) : setting?.layered(settings);
-		},
+		get: path => lookup(path)?.layered(settings),
 		set: (path, value) => resolve(path).set(settings, value),
 		unset: path => resolve(path).unset(settings),
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,

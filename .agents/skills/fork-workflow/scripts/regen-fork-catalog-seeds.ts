@@ -8,11 +8,10 @@
  * network state of the day. During a fork sync the base must stay upstream's
  * generated snapshot. This tool adds back only the seed rows authored in
  * `rules/providers/*.kdl` (`bundle="always"`) whose ids are missing, built
- * through the official `buildModel()` compiler so KDL model rules (kind,
+ * through the generator's own `buildGeneratedModel()` so KDL model rules (kind,
  * web-search, service-tier) apply. Deterministic and offline: every run also
- * rewrites the file in the canonical gen:models format (compact, sorted),
- * undoing accidental pretty-printing (e.g. a `jq` pass during a manual
- * conflict resolution).
+ * rewrites the file through the catalog encoder (`encodeModelCatalog`, sorted
+ * like gen:models), undoing accidental hand edits during a conflict resolution.
  *
  * <repo-root> may be the primary checkout or any worktree. The catalog module
  * graph (and therefore the freshly regenerated rules.json) is imported from
@@ -30,9 +29,19 @@ interface SeedModelSpec {
 /** A fully resolved models.json row as produced by the catalog compiler. */
 type BundledModel = Record<string, unknown>;
 
-/** `packages/catalog/src/build.ts`, imported from the target tree. */
-interface BuildModule {
-	buildModel(spec: SeedModelSpec): BundledModel;
+type Catalog = Record<string, Record<string, BundledModel>>;
+
+/** `packages/catalog/scripts/generate-models.ts`, imported from the target tree. */
+interface GeneratorModule {
+	buildGeneratedModel(spec: SeedModelSpec): BundledModel;
+}
+
+/** `packages/catalog/src/model-catalog-format.ts`, imported from the target tree. */
+interface FormatModule {
+	openModelCatalog(value: unknown): unknown;
+	getCatalogProviders(catalog: unknown): string[];
+	getCatalogProvider(catalog: unknown, provider: string): Record<string, BundledModel> | undefined;
+	encodeModelCatalog(models: Catalog): string;
 }
 
 /** `packages/catalog/src/compat/providers.ts`, imported from the target tree. */
@@ -50,11 +59,10 @@ interface CompiledSeed {
 }
 
 interface CatalogModules {
-	build: BuildModule;
+	format: FormatModule;
+	generator: GeneratorModule;
 	providers: ProvidersModule;
 }
-
-type Catalog = Record<string, Record<string, BundledModel>>;
 
 /** Deterministic, offline models.json seed injector for fork syncs. */
 class ForkCatalogSeedRegenerator {
@@ -70,15 +78,25 @@ class ForkCatalogSeedRegenerator {
 	/** Always leaves models.json in the canonical gen:models format, with every
 	 *  missing `bundle="always"` seed row re-injected. */
 	async run(): Promise<void> {
-		const models = JSON.parse(await Bun.file(this.#modelsPath).text()) as Catalog;
-		const injected = await this.#injectMissingSeeds(models);
-		await Bun.write(this.#modelsPath, JSON.stringify(this.#sorted(models)));
+		const modules = await this.#loadModules();
+		const models = this.#decode(modules.format, await Bun.file(this.#modelsPath).json());
+		const injected = this.#injectMissingSeeds(modules, models);
+		await Bun.write(this.#modelsPath, modules.format.encodeModelCatalog(this.#sorted(models)));
 		console.log(`regen-fork-catalog-seeds: ${injected} seed row(s) injected; models.json canonical`);
 	}
 
+	/** Materializes every provider of the encoded catalog into plain rows. */
+	#decode(format: FormatModule, raw: unknown): Catalog {
+		const catalog = format.openModelCatalog(raw);
+		const models: Catalog = {};
+		for (const providerId of format.getCatalogProviders(catalog)) {
+			models[providerId] = format.getCatalogProvider(catalog, providerId) ?? {};
+		}
+		return models;
+	}
+
 	/** Adds every missing `bundle="always"` seed row, built by the official compiler. */
-	async #injectMissingSeeds(models: Catalog): Promise<number> {
-		const modules = await this.#loadModules();
+	#injectMissingSeeds(modules: CatalogModules, models: Catalog): number {
 		let injected = 0;
 		for (const [providerId, entry] of Object.entries(modules.providers.providerEntries())) {
 			if (entry.seed?.bundle !== "always") continue;
@@ -89,7 +107,7 @@ class ForkCatalogSeedRegenerator {
 			}
 			for (const row of modules.providers.seedModels(providerId)) {
 				if (bucket[row.id] !== undefined) continue;
-				bucket[row.id] = modules.build.buildModel(row);
+				bucket[row.id] = modules.generator.buildGeneratedModel(row);
 				injected++;
 			}
 		}
@@ -100,15 +118,16 @@ class ForkCatalogSeedRegenerator {
 	async #loadModules(): Promise<CatalogModules> {
 		if (this.#modules === null) {
 			this.#modules = {
-				build: await this.#importModule<BuildModule>("build.ts"),
-				providers: await this.#importModule<ProvidersModule>("compat/providers.ts"),
+				format: await this.#importModule<FormatModule>("src/model-catalog-format.ts"),
+				generator: await this.#importModule<GeneratorModule>("scripts/generate-models.ts"),
+				providers: await this.#importModule<ProvidersModule>("src/compat/providers.ts"),
 			};
 		}
 		return this.#modules;
 	}
 
 	async #importModule<T>(module: string): Promise<T> {
-		return import(pathToFileURL(path.join(this.#root, "packages/catalog/src", module)).href) as Promise<T>;
+		return import(pathToFileURL(path.join(this.#root, "packages/catalog", module)).href) as Promise<T>;
 	}
 
 	/** Mirrors gen:models output shape: providers and ids in localeCompare order. */

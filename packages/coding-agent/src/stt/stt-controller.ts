@@ -1,17 +1,18 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
-import { isCloudTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
-import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
-import { resolveRoleChain } from "../config/model-resolver";
+import { cfgOffline } from "../config/auxiliary-model-policy";
+import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
-import { encodePcm16Wav, floatToPcm16 } from "./wav";
+import { encodePcm16Wav, floatToPcm16, rmsLevel } from "./wav";
 
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
 
@@ -21,11 +22,13 @@ export type SttState = "idle" | "recording" | "transcribing";
 export interface SttCallbacks {
 	showWarning(msg: string): void;
 	showStatus(msg: string): void;
+	/** Withdraw the progress status this capture showed ("Transcribing..."): its text landed. */
+	clearStatus(): void;
 	onStateChange(state: SttState): void;
+	/** The microphone's loudness (RMS, 0–1) for each captured chunk while recording. */
+	onLevel?(level: number): void;
 	/** Keep this capture as a draft, without interpreting submit commands. */
 	manualSubmit?: boolean;
-	submitEditor?(editor: SttTarget): void;
-	subscribeFocus?(listener: () => void): () => void;
 }
 
 /** The slice of a text input the controller dictates into. */
@@ -51,50 +54,7 @@ export interface STTControllerDependencies {
 	settings: Settings;
 	registry: SttRegistry;
 	getSessionId?: () => string;
-}
-
-interface NormalizedTarget {
-	readonly resolve: () => SttTarget | null;
-	readonly fallback: SttTarget;
-	readonly routing: boolean;
-	readonly subscribeFocus?: ((listener: () => void) => () => void) | undefined;
-}
-
-interface DeliveryPolicy {
-	onPartial(text: string): void;
-	onSegment(text: string): void;
-	deliver(targetEditor: SttTarget | null, finalText: string): string;
-}
-
-function normalizeTarget(
-	editorOrResolver: SttTarget | (() => SttTarget | null),
-	optionsOrCallback: SttCallbacks | SttTarget,
-	maybeOptions?: SttCallbacks,
-): [NormalizedTarget, SttCallbacks] {
-	if (typeof editorOrResolver === "function") {
-		const resolve = editorOrResolver;
-		const fallback = optionsOrCallback as SttTarget;
-		const options = maybeOptions as SttCallbacks;
-		return [
-			{
-				resolve,
-				fallback,
-				routing: true,
-				subscribeFocus: options.subscribeFocus ? listener => options.subscribeFocus!(listener) : undefined,
-			},
-			options,
-		];
-	}
-	const editor = editorOrResolver;
-	const options = optionsOrCallback as SttCallbacks;
-	return [
-		{
-			resolve: () => editor,
-			fallback: editor,
-			routing: false,
-		},
-		options,
-	];
+	getSessionProvider?: () => string | undefined;
 }
 
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
@@ -106,14 +66,13 @@ export class STTController {
 	/** Cancels the start in flight: its model preflight wait and whatever start step follows it. */
 	#startAbort: AbortController | null = null;
 	#disposed = false;
+	/** The accelerated-device fallback warning is shown once per controller. */
+	#deviceFallbackWarned = false;
 	readonly #createCapture: CaptureFactory;
 	readonly #settings: Settings;
 	readonly #registry: SttRegistry | undefined;
 	readonly #getSessionId: (() => string) | undefined;
-
-	#target: NormalizedTarget | null = null;
-	#unsubscribeFocus: (() => void) | null = null;
-	#lastPartial = "";
+	readonly #getSessionProvider: (() => string | undefined) | undefined;
 
 	// Live streaming capture.
 	#stream: SttStreamHandle | null = null;
@@ -130,72 +89,6 @@ export class STTController {
 	/** Captured cloud-dictation audio, converted to 16-bit PCM on arrival (half the Float32 footprint). */
 	#cloudAudio: Int16Array[] = [];
 
-	readonly #directPolicy: DeliveryPolicy = {
-		onPartial: (text: string): void => {
-			this.#streamEditor?.setVolatileText(this.#prefixed(text));
-		},
-		onSegment: (text: string): void => {
-			const prefixed = this.#prefixed(text);
-			if (!prefixed) {
-				this.#streamEditor?.clearVolatileText();
-				return;
-			}
-			this.#streamEditor?.commitVolatileText(prefixed);
-			this.#streamCommitted = true;
-			this.#streamUtterance += prefixed;
-		},
-		deliver: (targetEditor: SttTarget | null, finalText: string): string => {
-			if (!this.#streamCommitted && finalText) {
-				const prefixed = this.#prefixed(finalText);
-				if (prefixed) {
-					targetEditor?.commitVolatileText(prefixed);
-					this.#streamCommitted = true;
-					this.#streamUtterance = prefixed;
-				}
-			}
-			this.#streamEditor?.clearVolatileText();
-			return this.#streamUtterance;
-		},
-	};
-
-	readonly #routingPolicy: DeliveryPolicy = {
-		onPartial: (text: string): void => {
-			this.#lastPartial = text;
-			if (this.#handleFocusChange()) return;
-			const preview = this.#currentVolatilePreview();
-			if (!preview) {
-				this.#streamEditor?.clearVolatileText();
-				return;
-			}
-			this.#streamEditor?.setVolatileText(preview);
-		},
-		onSegment: (text: string): void => {
-			this.#lastPartial = "";
-			const prefixed = this.#prefixed(text);
-			if (prefixed) {
-				this.#streamCommitted = true;
-				this.#streamUtterance += prefixed;
-			}
-			if (this.#handleFocusChange()) return;
-			if (this.#state !== "recording") return;
-			if (!this.#streamUtterance) {
-				this.#streamEditor?.clearVolatileText();
-				return;
-			}
-			this.#streamEditor?.setVolatileText(this.#streamUtterance);
-		},
-		deliver: (targetEditor: SttTarget | null, finalText: string): string => {
-			const transcript = (finalText || this.#streamUtterance).trim();
-			this.#streamEditor?.clearVolatileText();
-			if (transcript) {
-				targetEditor?.commitVolatileText(transcript);
-			}
-			return transcript;
-		},
-	};
-
-	#policy: DeliveryPolicy = this.#directPolicy;
-
 	/** Creates a controller; tests may replace the hardware capture boundary. */
 	constructor();
 	constructor(createCapture: CaptureFactory);
@@ -210,11 +103,13 @@ export class STTController {
 			this.#settings = dependencies?.settings ?? settings;
 			this.#registry = dependencies?.registry;
 			this.#getSessionId = dependencies?.getSessionId;
+			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
 			this.#createCapture = onAudio => new AudioCapture(16_000, onAudio);
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
+			this.#getSessionProvider = createCaptureOrDependencies?.getSessionProvider;
 		}
 	}
 
@@ -227,17 +122,12 @@ export class STTController {
 		options.onStateChange(state);
 	}
 
-	/** Start dictating into `editor` (or the editor `resolveEditor` returns as focus moves), reporting to
-	 *  `options` until the capture ends. A no-op while a capture is starting, recording, or transcribing. */
-	async start(editor: SttTarget, options: SttCallbacks): Promise<void>;
-	async start(resolveEditor: () => SttTarget | null, fallbackEditor: SttTarget, options: SttCallbacks): Promise<void>;
-	async start(
-		editorOrResolver: SttTarget | (() => SttTarget | null),
-		optionsOrCallback: SttCallbacks | SttTarget,
-		maybeOptions?: SttCallbacks,
-	): Promise<void> {
-		const [target, options] = normalizeTarget(editorOrResolver, optionsOrCallback, maybeOptions);
-		await this.#startCapture(target, options);
+	/** Start dictating into `editor`, reporting to `options` until the capture ends. A no-op while a
+	 *  capture is starting, recording, or transcribing. */
+	async start(editor: SttTarget, options: SttCallbacks): Promise<void> {
+		if (this.#state === "transcribing") options.showStatus("Transcription in progress...");
+		if (this.#disposed || this.#toggling || this.#state !== "idle") return;
+		await this.#transition(options, () => this.#start(editor, options));
 	}
 
 	/** Stop the running capture and transcribe it. A capture still starting is cancelled: a pending
@@ -253,26 +143,10 @@ export class STTController {
 		if (this.#state === "recording" && callbacks) await this.#transition(callbacks, () => this.#stop(callbacks));
 	}
 
-	/** Stop a capture that is starting or recording; otherwise start one. */
-	async toggle(editor: SttTarget, options: SttCallbacks): Promise<void>;
-	async toggle(resolveEditor: () => SttTarget | null, fallbackEditor: SttTarget, options: SttCallbacks): Promise<void>;
-	async toggle(
-		editorOrResolver: SttTarget | (() => SttTarget | null),
-		optionsOrCallback: SttCallbacks | SttTarget,
-		maybeOptions?: SttCallbacks,
-	): Promise<void> {
-		if (this.#state === "recording" || (this.#toggling && this.#state === "idle")) {
-			await this.stop();
-			return;
-		}
-		const [target, options] = normalizeTarget(editorOrResolver, optionsOrCallback, maybeOptions);
-		await this.#startCapture(target, options);
-	}
-
-	async #startCapture(target: NormalizedTarget, options: SttCallbacks): Promise<void> {
-		if (this.#state === "transcribing") options.showStatus("Transcription in progress...");
-		if (this.#disposed || this.#toggling || this.#state !== "idle") return;
-		await this.#transition(options, () => this.#start(target, options));
+	/** Stop a capture that is starting or recording; otherwise start one into `editor`. */
+	async toggle(editor: SttTarget, options: SttCallbacks): Promise<void> {
+		if (this.#state === "recording" || (this.#toggling && this.#state === "idle")) await this.stop();
+		else await this.start(editor, options);
 	}
 
 	/** Run one start/stop step, then honor a stop requested while it was in flight. */
@@ -291,13 +165,15 @@ export class STTController {
 		}
 	}
 
-	#resolveModel(): Model<Api> | undefined {
+	#resolveCandidate(): RoleChainCandidate | undefined {
 		if (!this.#registry) return undefined;
 		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
-		return resolveRoleChain("dictation", this.#settings, pool)[0]?.model;
+		return resolveRoleChain("dictation", this.#settings, pool).find(
+			candidate => !cfgOffline.get(this.#settings) || candidate.model.provider === this.#getSessionProvider?.(),
+		);
 	}
 
-	#resolveModelKey(model = this.#resolveModel()): SttModelKey {
+	#resolveModelKey(model = this.#resolveCandidate()?.model): SttModelKey {
 		return resolveSttModelSpec(model?.id).key;
 	}
 
@@ -344,20 +220,37 @@ export class STTController {
 		});
 	}
 
-	async #start(target: NormalizedTarget, options: SttCallbacks): Promise<void> {
+	async #start(editor: SttTarget, options: SttCallbacks): Promise<void> {
 		const abort = new AbortController();
 		this.#startAbort = abort;
 		try {
-			await this.#startWith(target, options, abort.signal);
+			await this.#startWith(editor, options, abort.signal);
 		} finally {
 			if (this.#startAbort === abort) this.#startAbort = null;
 		}
 	}
 
-	async #startWith(target: NormalizedTarget, options: SttCallbacks, signal: AbortSignal): Promise<void> {
-		let model = this.#resolveModel();
-		if (model && isCloudTranscriptionApi(model.api)) {
-			this.#startBuffered(target, options, model);
+	async #startWith(editor: SttTarget, options: SttCallbacks, signal: AbortSignal): Promise<void> {
+		const first = this.#resolveCandidate();
+		if (cfgOffline.get(this.#settings) && !first) {
+			options.showWarning("No dictation model matches the active session provider in offline mode.");
+			return;
+		}
+		if (first?.replaces) {
+			options.showWarning(
+				`Dictation model ${first.replaces} not found; using ${first.model.provider}/${first.model.id}`,
+			);
+		} else if (!first && this.#registry) {
+			// Empty chain: nothing replaced the configured selector, so the built-in local model runs.
+			const role = this.#settings.getModelRole("dictation")?.trim();
+			const qualified = role
+				? (resolveConfiguredModelPatterns(role, this.#settings) ?? [role]).find(pattern => pattern.includes("/"))
+				: undefined;
+			if (qualified) options.showWarning(`Dictation model ${qualified} not found; using the built-in local model`);
+		}
+		let model = first?.model;
+		if (model && isTranscriptionApi(model.api)) {
+			this.#startBuffered(editor, options, model);
 			return;
 		}
 		if (model && model.api !== "local-inference") {
@@ -367,9 +260,13 @@ export class STTController {
 
 		let modelKey = await this.#ensureDeps(options, this.#resolveModelKey(model), signal);
 		if (!modelKey || signal.aborted) return;
-		model = this.#resolveModel();
-		if (model && isCloudTranscriptionApi(model.api)) {
-			this.#startBuffered(target, options, model);
+		model = this.#resolveCandidate()?.model;
+		if (cfgOffline.get(this.#settings) && !model) {
+			options.showWarning("No dictation model matches the active session provider in offline mode.");
+			return;
+		}
+		if (model && isTranscriptionApi(model.api)) {
+			this.#startBuffered(editor, options, model);
 			return;
 		}
 		if (model && model.api !== "local-inference") {
@@ -381,7 +278,11 @@ export class STTController {
 			modelKey = await this.#ensureDeps(options, startModelKey, signal);
 			if (!modelKey || signal.aborted) return;
 		}
-		await this.#startStreaming(target, options, modelKey);
+		if (cfgOffline.get(this.#settings) && model?.provider !== this.#getSessionProvider?.()) {
+			options.showWarning("Dictation is unavailable: the active session provider changed in offline mode.");
+			return;
+		}
+		await this.#startStreaming(editor, options, modelKey);
 	}
 
 	async #stop(options: SttCallbacks): Promise<void> {
@@ -389,41 +290,11 @@ export class STTController {
 		else await this.#stopStreaming(options);
 	}
 
-	#attachFocus(target: NormalizedTarget, options: SttCallbacks): void {
-		this.#target = target;
-		this.#policy = target.routing ? this.#routingPolicy : this.#directPolicy;
-		this.#streamCallbacks = options;
-		this.#streamEditor = target.resolve();
-		this.#lastPartial = "";
-		this.#unsubscribeFocus = target.routing
-			? (target.subscribeFocus?.(() => this.#handleFocusChange()) ?? null)
-			: null;
-	}
-
-	#releaseFocus(): void {
-		this.#unsubscribeFocus?.();
-		this.#unsubscribeFocus = null;
-		this.#target = null;
-		this.#policy = this.#directPolicy;
-		this.#lastPartial = "";
-	}
-
-	#handleFocusChange(): boolean {
-		if (this.#disposed || this.#state !== "recording") return false;
-		if (!this.#target?.routing) return false;
-		const nextEditor = this.#target.resolve() ?? null;
-		if (nextEditor === this.#streamEditor) return false;
-		this.#streamEditor?.clearVolatileText();
-		this.#streamEditor = nextEditor;
-		const preview = this.#currentVolatilePreview();
-		if (preview) nextEditor?.setVolatileText(preview);
-		return true;
-	}
-
 	// ── Buffered cloud transcription ────────────────────────────────
 
-	#startBuffered(target: NormalizedTarget, options: SttCallbacks, model: Model<Api>): void {
-		this.#attachFocus(target, options);
+	#startBuffered(editor: SttTarget, options: SttCallbacks, model: Model<Api>): void {
+		this.#streamEditor = editor;
+		this.#streamCallbacks = options;
 		this.#streamCommitted = false;
 		this.#streamUtterance = "";
 		this.#streamAbort = new AbortController();
@@ -451,6 +322,7 @@ export class STTController {
 					options.showWarning(error.message);
 					return;
 				}
+				options.onLevel?.(rmsLevel(samples));
 				if (samples.length > 0) this.#cloudAudio.push(floatToPcm16(samples));
 			});
 		} catch (err) {
@@ -487,40 +359,62 @@ export class STTController {
 		}
 		this.#streamRecorder = null;
 
+		const registry = this.#registry;
+		await this.#settleTranscript(
+			options,
+			"cloud",
+			() => {
+				if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
+					throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
+				}
+				const language = cfgSttLanguage.get(this.#settings);
+				return transcribeAudio(
+					model,
+					{
+						audio: encodePcm16Wav(this.#cloudAudio),
+						mimeType: "audio/wav",
+						fileName: "dictation.wav",
+						responseFormat: "json",
+						...(language && { language }),
+					},
+					{
+						apiKey: registry.resolver(model, this.#getSessionId?.()),
+						signal: abort.signal,
+					},
+				).then(result => result.text);
+			},
+			() => this.#cleanupCloud(),
+		);
+	}
+
+	/**
+	 * Await the final transcript, warn on failure unless disposed meanwhile, then insert it,
+	 * run `cleanup`, and return to idle; a disposed controller only cleans up.
+	 */
+	async #settleTranscript(
+		options: SttCallbacks,
+		kind: "cloud" | "live",
+		transcribe: () => Promise<string>,
+		cleanup: () => void,
+	): Promise<void> {
 		let failed = false;
 		let finalText = "";
 		try {
-			const language = cfgSttLanguage.get(this.#settings);
-			const result = await transcribeAudio(
-				model,
-				{
-					audio: encodePcm16Wav(this.#cloudAudio),
-					mimeType: "audio/wav",
-					fileName: "dictation.wav",
-					responseFormat: "json",
-					...(language && { language }),
-				},
-				{
-					apiKey: this.#registry.resolver(model, this.#getSessionId?.()),
-					signal: abort.signal,
-				},
-			);
-			finalText = result.text.trim();
+			finalText = (await transcribe()).trim();
 		} catch (err) {
 			failed = true;
 			if (!this.#disposed) {
 				const msg = err instanceof Error ? err.message : "Transcription failed";
 				options.showWarning(msg);
-				logger.error("STT cloud transcription failed", { error: msg });
+				logger.error(`STT ${kind} transcription failed`, { error: msg });
 			}
 		}
 		if (this.#disposed) {
-			this.#cleanupCloud();
+			cleanup();
 			return;
 		}
-
 		this.#finishTranscript(finalText, failed, options);
-		this.#cleanupCloud();
+		cleanup();
 		this.#setState("idle", options);
 	}
 
@@ -533,17 +427,9 @@ export class STTController {
 		this.#streamCommitted = false;
 		this.#streamAbort = null;
 		this.#streamUtterance = "";
-		this.#releaseFocus();
 	}
 
 	// ── Live streaming ──────────────────────────────────────────────
-
-	#currentVolatilePreview(): string {
-		const partial = this.#lastPartial.replace(/\s+/g, " ").trim();
-		if (!this.#streamUtterance) return partial;
-		if (!partial) return this.#streamUtterance;
-		return `${this.#streamUtterance} ${partial}`;
-	}
 
 	/** Segment text gets a leading space once a prior segment is committed, so
 	 *  phrases join naturally; the first phrase is inserted at the cursor as-is. */
@@ -553,9 +439,10 @@ export class STTController {
 		return this.#streamCommitted ? ` ${normalized}` : normalized;
 	}
 
-	async #startStreaming(target: NormalizedTarget, options: SttCallbacks, modelKey: SttModelKey): Promise<void> {
+	async #startStreaming(editor: SttTarget, options: SttCallbacks, modelKey: SttModelKey): Promise<void> {
 		const language = cfgSttLanguage.get(this.#settings);
-		this.#attachFocus(target, options);
+		this.#streamEditor = editor;
+		this.#streamCallbacks = options;
 		this.#streamCommitted = false;
 		this.#streamUtterance = "";
 		this.#streamAbort = new AbortController();
@@ -564,11 +451,25 @@ export class STTController {
 			signal: this.#streamAbort.signal,
 			onPartial: text => {
 				if (this.#disposed || this.#state !== "recording") return;
-				this.#policy.onPartial(text);
+				this.#streamEditor?.setVolatileText(this.#prefixed(text));
+			},
+			onDeviceFallback: ({ device, fallbackDevice, error }) => {
+				if (this.#disposed || this.#deviceFallbackWarned) return;
+				this.#deviceFallbackWarned = true;
+				options.showWarning(
+					`Dictation model could not load on ${device} (${error.split("\n")[0]}); running on ${fallbackDevice} instead, which may be slower.`,
+				);
 			},
 			onSegment: text => {
 				if (this.#disposed) return;
-				this.#policy.onSegment(text);
+				const prefixed = this.#prefixed(text);
+				if (prefixed) {
+					this.#streamEditor?.commitVolatileText(prefixed);
+					this.#streamCommitted = true;
+					this.#streamUtterance += prefixed;
+				} else {
+					this.#streamEditor?.clearVolatileText();
+				}
 			},
 		});
 		this.#stream = stream;
@@ -595,6 +496,7 @@ export class STTController {
 					options.showWarning(error.message);
 					return;
 				}
+				options.onLevel?.(rmsLevel(samples));
 				stream.pushAudio(samples);
 			});
 		} catch (err) {
@@ -628,25 +530,12 @@ export class STTController {
 		}
 		this.#streamRecorder = null;
 
-		let failed = false;
-		let finalText = "";
-		try {
-			finalText = (await stream.stop()).trim();
-		} catch (err) {
-			failed = true;
-			if (!this.#disposed) {
-				const msg = err instanceof Error ? err.message : "Transcription failed";
-				options.showWarning(msg);
-				logger.error("STT live transcription failed", { error: msg });
-			}
-		}
-		if (this.#disposed) {
-			this.#cleanupStream();
-			return;
-		}
-		this.#finishTranscript(finalText, failed, options);
-		this.#cleanupStream();
-		this.#setState("idle", options);
+		await this.#settleTranscript(
+			options,
+			"live",
+			() => stream.stop(),
+			() => this.#cleanupStream(),
+		);
 	}
 
 	#cleanupStream(): void {
@@ -657,42 +546,32 @@ export class STTController {
 		this.#streamCommitted = false;
 		this.#streamAbort = null;
 		this.#streamUtterance = "";
-		this.#releaseFocus();
-	}
-
-	#updateStatusAfterDelivery(transcript: string, failed: boolean, isFallback: boolean, options: SttCallbacks): void {
-		if (failed) return;
-		if (!transcript) {
-			options.showStatus("No speech detected.");
-			return;
-		}
-		if (isFallback) {
-			options.showStatus("Dictation inserted into composer draft.");
-			return;
-		}
-		options.showStatus("");
 	}
 
 	#finishTranscript(finalText: string, failed: boolean, options: SttCallbacks): void {
-		const target = this.#target;
-		const focused = target?.resolve() ?? null;
-		const targetEditor = focused ?? target?.fallback ?? null;
-		const isFallback = Boolean(target?.routing && !focused);
-
-		const transcript = this.#policy.deliver(targetEditor, finalText);
-
-		this.#updateStatusAfterDelivery(transcript, failed, isFallback, options);
-
-		if (options.manualSubmit || !transcript || failed || !targetEditor) return;
-		const trigger = cfgSttSubmitTrigger.get(this.#settings);
-		const { submit, trimTrailing } = evaluateSubmitTrigger(transcript, trigger);
-		if (trimTrailing > 0) targetEditor.deleteBeforeCursor(trimTrailing);
-		if (!submit) return;
-		if (options.submitEditor) {
-			options.submitEditor(targetEditor);
-			return;
+		if (!this.#streamCommitted && finalText) {
+			const prefixed = this.#prefixed(finalText);
+			this.#streamEditor?.commitVolatileText(prefixed);
+			this.#streamCommitted = true;
+			this.#streamUtterance = prefixed;
+		} else {
+			this.#streamEditor?.clearVolatileText();
 		}
-		targetEditor.submit();
+		if (!failed) {
+			if (this.#streamCommitted) options.clearStatus();
+			else options.showStatus("No speech detected.");
+		}
+
+		if (!options.manualSubmit && this.#streamCommitted && !failed && this.#streamEditor) {
+			const trigger = cfgSttSubmitTrigger.get(this.#settings);
+			const { submit, trimTrailing } = evaluateSubmitTrigger(this.#streamUtterance, trigger);
+			if (trimTrailing > 0) {
+				this.#streamEditor.deleteBeforeCursor(trimTrailing);
+			}
+			if (submit) {
+				this.#streamEditor.submit();
+			}
+		}
 	}
 
 	dispose(): void {

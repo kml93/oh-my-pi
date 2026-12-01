@@ -26,8 +26,7 @@ fi
 
 version=$(cd "$repo_root" && bun -e "console.log(require('./packages/natives/package.json').version)")
 version_cache=$cache_root/$version
-modern=pi_natives.linux-x64-modern.node
-baseline=pi_natives.linux-x64-baseline.node
+addon=pi_natives.linux-x64.node
 
 case $(uname -s):$(uname -m) in
   Linux:x86_64) ;;
@@ -45,11 +44,11 @@ addon_is_current() {
 }
 
 cache_is_current() {
-  addon_is_current "$version_cache/$modern" && addon_is_current "$version_cache/$baseline"
+  addon_is_current "$version_cache/$addon"
 }
 
 workspace_is_current() {
-  addon_is_current "$native_dir/$modern" && addon_is_current "$native_dir/$baseline"
+  addon_is_current "$native_dir/$addon"
 }
 
 fetch_addons() {
@@ -58,8 +57,7 @@ fetch_addons() {
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp" >/dev/null 2>&1' EXIT HUP INT TERM
   curl -fsSL --retry 3 "$tarball" | tar -xz -C "$tmp"
-  cp "$tmp/package/$modern" "$version_cache/$modern"
-  cp "$tmp/package/$baseline" "$version_cache/$baseline"
+  cp "$tmp/package/$addon" "$version_cache/$addon"
   rm -rf "$tmp" >/dev/null 2>&1
   trap - EXIT HUP INT TERM
   cache_is_current || {
@@ -71,9 +69,8 @@ fetch_addons() {
 
 install_addons() {
   mkdir -p "$native_dir"
-  rm -f "$native_dir/$modern" "$native_dir/$baseline" >/dev/null 2>&1
-  ln "$version_cache/$modern" "$native_dir/$modern" 2>/dev/null || cp "$version_cache/$modern" "$native_dir/$modern"
-  ln "$version_cache/$baseline" "$native_dir/$baseline" 2>/dev/null || cp "$version_cache/$baseline" "$native_dir/$baseline"
+  rm -f "$native_dir/$addon" >/dev/null 2>&1
+  ln "$version_cache/$addon" "$native_dir/$addon" 2>/dev/null || cp "$version_cache/$addon" "$native_dir/$addon"
   workspace_is_current || {
     echo "setup-minimum-runtime-dev: failed to install addons for version $version" >&2
     exit 1
@@ -105,8 +102,8 @@ if ! workspace_is_current; then
   install_addons
 fi
 
-if [ ! -f "$repo_root/packages/coding-agent/src/export/html/tool-views.generated.js" ]; then
-  bun run gen:tool-views
+if [ ! -f "$repo_root/packages/coding-agent/src/export/html/viewer.generated.json" ]; then
+  bun run gen:export-viewer
 fi
 
 sh "$repo_root/scripts/link-omp.sh"

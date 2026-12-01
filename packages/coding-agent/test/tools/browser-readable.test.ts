@@ -2,49 +2,15 @@ import { describe, expect, it } from "bun:test";
 import { extractReadableFromHtml } from "@oh-my-pi/pi-coding-agent/tools/browser";
 
 describe("browser readable extraction", () => {
-	it("extracts markdown content from article-style pages", async () => {
-		const html = `<!doctype html>
-			<html>
-				<head><title>Docs</title></head>
-				<body>
-					<article>
-						<h1>Responses API</h1>
-						<p>The Responses API stores output only when you opt in.</p>
-					</article>
-				</body>
-			</html>`;
-
-		const result = await extractReadableFromHtml(html, "https://example.com/docs", "markdown");
-
-		expect(result).not.toBeNull();
-		expect(result?.title).toBe("Docs");
-		expect(result?.markdown).toContain("Responses API");
-		expect(result?.markdown).toContain("stores output only when you opt in");
-	});
-
-	it("extracts docs-style main content", async () => {
-		const html = `<!doctype html>
-			<html>
-				<head><title>Reference</title></head>
-				<body>
-					<div class="app-shell">
-						<nav>Navigation</nav>
-						<main data-pagefind-body>
-							<section>
-								<h1>Apps SDK</h1>
-								<p>Build once, run in many places.</p>
-							</section>
-						</main>
-					</div>
-				</body>
-			</html>`;
-
-		const result = await extractReadableFromHtml(html, "https://developers.openai.com/apps-sdk/reference", "text");
-
-		expect(result).not.toBeNull();
-		expect(result?.title).toBe("Reference");
-		expect(result?.text).toContain("Apps SDK");
-		expect(result?.text).toContain("Build once, run in many places");
+	it.each([
+		["markdown", "article", "Docs", "Responses API", "Stores output only when you opt in."],
+		["text", "main data-pagefind-body", "Reference", "Apps SDK", "Build once, run in many places."],
+	] as const)("extracts %s from %s", async (format, tag, title, heading, body) => {
+		const html = `<!doctype html><title>${title}</title><nav>Navigation</nav><${tag}><h1>${heading}</h1><p>${body}</p></${tag.split(" ", 1)[0]}>`;
+		const result = await extractReadableFromHtml(html, "https://example.com/", format);
+		expect(result?.title).toBe(title);
+		expect(result?.[format]).toContain(heading);
+		expect(result?.[format]).toContain(body);
 	});
 
 	it("scopes extraction to a selector", async () => {
@@ -79,6 +45,12 @@ describe("browser readable extraction", () => {
 		expect(result?.markdown).toContain("Use brew.");
 		expect(result?.markdown).not.toContain("Use apt.");
 		expect(result?.markdown).not.toContain("Read logs.");
+	});
+
+	it("keeps underscores inside identifiers in filtered plain text", async () => {
+		const html = `<main><h2>Setup DOCX_NEEDLE_1</h2><p>Set my__var, <em>not</em> _this_ or __init__.</p><h2>Other</h2><p>no</p></main>`;
+		const result = await extractReadableFromHtml(html, "https://example.com/", "text", { filter: "setup" });
+		expect(result?.text).toBe("Setup DOCX_NEEDLE_1\n\nSet my__var, not _this_ or __init__.");
 	});
 
 	it("keeps block boundaries as line breaks in Readability text", async () => {
