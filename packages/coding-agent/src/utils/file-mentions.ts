@@ -449,12 +449,13 @@ export async function generateFileMentionMessages(
 			const content = await Bun.file(absolutePath).text();
 			const snapshotStore = options?.useHashLines ? options.snapshotStore : undefined;
 			const normalized = snapshotStore ? normalizeToLF(content) : content;
-			if (selector) {
-				const selection = buildSelectionOutput(normalized, resolved, selector, snapshotStore);
-				if (selection)
-					files.push({ path: resolvedPath, content: selection.output, lineCount: selection.lineCount });
+			const selection = selector && buildSelectionOutput(normalized, resolved, selector, snapshotStore);
+			if (selection) {
+				files.push({ path: resolvedPath, content: selection.output, lineCount: selection.lineCount });
 				continue;
 			}
+			// A selection past EOF injects nothing rather than the whole file.
+			if (selector) continue;
 			const displayText = snapshotStore ? splitAddressableFileLines(normalized).join("\n") : normalized;
 			const { body, notice, lineCount, firstLineCut, shownLines } = buildTextOutput(displayText);
 			let output = body + notice;
