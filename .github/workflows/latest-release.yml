@@ -156,5 +156,5 @@ jobs:
             || gh release create latest --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "omp latest (kml93 rolling)" \
               --notes "Rolling standalone builds of kml93, rebuilt on every push. Native addons are embedded — download omp-linux-x64 or omp-linux-arm64 (Termux: run through grun), chmod +x, done."
-          gh release upload latest omp-* LICENSE THIRD-PARTY-NOTICES.txt \
+          gh release upload latest omp-* LICENSE packages/coding-agent/THIRD-PARTY-NOTICES.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
