@@ -150,11 +150,7 @@ import {
 	loadSessionExtensions,
 } from "./extensibility/extensions/session-discovery";
 import { recordStartupVerdicts } from "./extensibility/extensions/startup-deferral";
-import {
-	createSkillDescriptionCompressor,
-	openSessionSkillDescriptionStore,
-	SkillDescriptionCatalog,
-} from "./extensibility/skill-descriptions";
+import { createSkillDescriptionCompressor, openSessionSkillDescriptionStore } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,
@@ -1096,7 +1092,7 @@ export interface CreateAgentSessionOptions {
 	 */
 	autoTitle?: boolean;
 	/**
-	 * Hold background routing-hint compression (skill descriptions, MCP namespace hints) until
+	 * Hold background routing-hint compression (MCP namespace hints) until
 	 * {@link AgentSession.startHintCompression}: resolving its model composes the
 	 * whole model catalog. The interactive TUI sets this and starts it after the first frame.
 	 * Default: false, which starts it once the session (and so its cost gate) exists.
@@ -4473,14 +4469,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);
-		const skillDescriptions = new SkillDescriptionCatalog({
-			store: ownedSkillDescriptionStore,
-			// Held until AgentSession exists: before then the root cost gate does not, so a request
-			// sent from the startup prompt render could go out ungated (see `startCompression` below).
-			deferCompression: true,
-			compress: createSkillDescriptionCompressor(modelRegistry, settings, hintCompressorOptions),
-			lock: hintLock,
-		});
 		mcpNamespaces = new MCPEvalNamespaceCatalog({
 			store: ownedSkillDescriptionStore,
 			deferCompression: true,
@@ -4725,7 +4713,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
-				skillDescriptions,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -5648,7 +5635,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
-			skillDescriptions,
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
@@ -5768,7 +5754,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (ownedSkillDescriptionStore) {
 			// Let in-flight compressions land before releasing the file.
 			session.addDisposer(
-				() => void skillDescriptions.waitForPending().finally(() => ownedSkillDescriptionStore.close()),
+				() =>
+					void (mcpNamespaces?.waitForPending() ?? Promise.resolve()).finally(() =>
+						ownedSkillDescriptionStore.close(),
+					),
 			);
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).

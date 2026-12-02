@@ -258,7 +258,7 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 	])("ignores reports cached under $name cache version", async ({ seededVersion, cacheVersion }) => {
 		const { provider, state } = sourcedProvider("fresh", cacheVersion);
 		const { store, storage } = await setup({ provider });
-		const key = `${seededVersion}:anthropic:default:oauth|account:account-1|email:a@example.com`;
+		const key = `${seededVersion}:anthropic:https://api.anthropic.com:oauth|account:account-1|email:a@example.com`;
 		seedCache(store, key, makeReport("a@example.com"), Date.now() + 60_000);
 
 		expect((await firstReport(storage)).metadata?.source).toBe("fresh");
@@ -353,6 +353,46 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
 		now += 31_000;
 		expect(used(await firstReport(storage), "anthropic:5h")).toBe(25);
 		expect(usageRequests).toBe(2);
+	});
+
+	it("reuses an account's report whether callers pass the API root or its /v1 Messages URL", async () => {
+		let usageRequests = 0;
+		const usageFetch = routedFetch(() => {
+			usageRequests++;
+			return Response.json(claudeUsageBody);
+		});
+		const { store, storage } = await setup({ usageFetch });
+		await firstReport(storage);
+		const requestsAfterRoot = usageRequests;
+		const v1 = await open(store, { usageFetch });
+		await v1.usage.reports({ baseUrlResolver: () => "https://api.anthropic.com/v1" });
+		expect(usageRequests).toBe(requestsAfterRoot);
+	});
+
+	it("holds every account on the endpoint after a 429 for at least its Retry-After", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		let limited = true;
+		let usageRequests = 0;
+		const usageFetch = routedFetch(() => {
+			usageRequests++;
+			return limited
+				? Response.json({ error: { type: "rate_limit_error" } }, { status: 429, headers: { "retry-after": "600" } })
+				: Response.json(claudeUsageBody);
+		});
+		const { storage } = await setup({ usageFetch }, [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")]);
+		await storage.usage.reports();
+		const throttled = usageRequests;
+		limited = false;
+
+		// Past each account's own one-minute cooldown, still inside the endpoint's Retry-After.
+		now += 120_000;
+		await storage.usage.reports();
+		expect(usageRequests).toBe(throttled);
+
+		now += 600_000;
+		await storage.usage.reports();
+		expect(usageRequests).toBeGreaterThan(throttled);
 	});
 });
 
@@ -738,7 +778,7 @@ describe("AuthStorage usage cache: terminal refresh failure", () => {
 	])("expired token + $kind refresh failure: keepsLastGood=$keepsLastGood", async ({ error, keepsLastGood }) => {
 		const row = oauthRow(3, "expired@example.com", Date.now() - 1000);
 		const { store, storage } = await setup({ refreshOAuthCredential: failRefresh(error) }, [row]);
-		const key = "3:anthropic:default:oauth|account:account-3|email:expired@example.com";
+		const key = "3:anthropic:https://api.anthropic.com:oauth|account:account-3|email:expired@example.com";
 		seedCache(store, key, makeReport("expired@example.com"), 1);
 		const fetchSpy = stubClaude(null);
 

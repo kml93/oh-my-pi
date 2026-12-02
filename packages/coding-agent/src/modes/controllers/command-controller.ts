@@ -43,7 +43,7 @@ import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
-import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
+import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove } from "../../session/session-move-notice";
@@ -202,6 +202,8 @@ function hasForkApiKeyOverride(argv: string[]): boolean {
 export class CommandController {
 	/** The report shown: docked above the composer, or a focused sheet/page (`sheet`). */
 	#report: { readonly dispose: () => void; readonly sheet?: OverlayHandle } | undefined;
+	/** Bumped when a report opens or the transcript resets; a report built across an await opens only if it is unchanged. */
+	#reportEpoch = 0;
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
@@ -232,6 +234,7 @@ export class CommandController {
 	 * describe what is gone.
 	 */
 	clearCommandReport(): void {
+		this.#reportEpoch++;
 		this.#clearReport();
 		this.#closeReportSheet();
 	}
@@ -274,6 +277,7 @@ export class CommandController {
 			},
 		});
 		this.#report = { dispose, sheet };
+		this.#reportEpoch++;
 	}
 
 	/**
@@ -324,6 +328,7 @@ export class CommandController {
 		placement.set("inline");
 		this.ctx.shell.dock.slot("report").set(() => node);
 		this.#report = { dispose };
+		this.#reportEpoch++;
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
@@ -1040,14 +1045,18 @@ export class CommandController {
 		this.#showMarkdownPanel("Available Tools", tools);
 	}
 
-	handleContextCommand(): void {
+	async handleContextCommand(): Promise<void> {
 		const session = this.ctx.session;
 		if (!session.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
 		}
-		// Validate capacity before tokenizing the whole history into a snapshot.
-		const breakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true });
+		// The estimate can wait on the first font scan. A report opened or a transcript reset
+		// meanwhile wins; turns landing meanwhile only age the savings lines.
+		const epoch = this.#reportEpoch;
+		const snapcompact = await estimateSessionSnapcompactSavings(session);
+		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+		const breakdown = computeSessionContextBreakdown(session, snapcompact);
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
 			return;

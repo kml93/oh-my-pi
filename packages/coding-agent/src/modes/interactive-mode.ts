@@ -1862,7 +1862,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.setStatusLine(this.statusLine, {
 			actions: {
 				"status.model": () => this.showModelSelector({ temporaryOnly: true }),
-				"status.context": () => this.handleContextCommand(),
+				"status.context": () => void this.handleContextCommand(),
 				"status.git": () => this.showGitUi(),
 				"status.cost": showUsage,
 				"status.usage": showUsage,
@@ -6441,6 +6441,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#presenter.presentToolCall(spec, options);
 	}
 
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
+		this.#presenter.presentFileChanges(toolCallId, toolName, details, at);
+	}
+
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
 		return this.#presenter.presentReadGroup(options);
 	}
@@ -6996,8 +7000,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#commandController.handleToolsCommand();
 	}
 
-	handleContextCommand(): void {
-		this.#commandController.handleContextCommand();
+	handleContextCommand(): Promise<void> {
+		return this.#commandController.handleContextCommand();
 	}
 
 	#vibeSessionTransitionBlocked(): boolean {
