@@ -38,7 +38,6 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
-import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
 import { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
@@ -525,10 +524,6 @@ export class VibeSessionRegistry {
 		return ids;
 	}
 
-	listIds(session: ToolSession): string[] {
-		return this.#listIds(this.ownerScope(session));
-	}
-
 	/** Ids of every live worker owned by `ownerId`, across all parent scopes (status-line tok/s aggregation). */
 	listIdsByOwner(ownerId: string): string[] {
 		const ids: string[] = [];
@@ -829,7 +824,7 @@ export class VibeSessionRegistry {
 		const reservedIds = this.#persistedIds(session, scope);
 		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
 		await session.agentOutputManager.reserve(reservedIds);
-		const id = await session.agentOutputManager.allocate(sanitizeAgentId(args.name) || generateTaskName());
+		const id = await session.agentOutputManager.allocate(args.name);
 		const parentSessionFile = scope.parentSessionFile;
 		const childSessionName = `${id}.jsonl`;
 		const childSessionFile = parentSessionFile
@@ -958,7 +953,6 @@ export class VibeSessionRegistry {
 			timeoutMs?: number;
 			signal?: AbortSignal;
 			toolCallId?: string;
-			hasActiveSpeculation?: () => boolean;
 		},
 	): Promise<VibeWaitOutcome> {
 		const scope = this.ownerScope(session);
@@ -1036,7 +1030,6 @@ export class VibeSessionRegistry {
 						toolCallId,
 						() =>
 							!args.signal?.aborted &&
-							!args.hasActiveSpeculation?.() &&
 							runningTurns.every(
 								({ record, job }) =>
 									record.turn?.jobId === job.id &&
@@ -1485,6 +1478,10 @@ export class VibeSessionRegistry {
 			const unsubscribe = live.subscribeRunState(state => {
 				if (state === "idle") idle.resolve();
 			});
+			// A disposed session can drop its listeners without reporting idle; its ref detaching ends the wait too.
+			const unwatch = AgentRegistry.global().onChange(() => {
+				if (this.#registeredAgent(record)?.session !== live) idle.resolve();
+			});
 			try {
 				if (live.isStreaming) {
 					if (record.turn) record.turn.settling = true;
@@ -1493,6 +1490,7 @@ export class VibeSessionRegistry {
 				}
 			} finally {
 				unsubscribe();
+				unwatch();
 			}
 		}
 		record.lastJobId = settledJobId;
